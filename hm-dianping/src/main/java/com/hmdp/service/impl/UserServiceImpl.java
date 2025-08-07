@@ -1,0 +1,187 @@
+package com.hmdp.service.impl;
+
+import cn.hutool.core.bean.BeanUtil;
+import cn.hutool.core.bean.copier.CopyOptions;
+import cn.hutool.core.lang.UUID;
+import cn.hutool.core.util.RandomUtil;
+import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.dto.LoginFormDTO;
+import com.hmdp.dto.Result;
+import com.hmdp.dto.UserDTO;
+import com.hmdp.entity.User;
+import com.hmdp.mapper.UserMapper;
+import com.hmdp.service.IUserService;
+import com.hmdp.utils.RedisConstants;
+import com.hmdp.utils.RegexUtils;
+import com.hmdp.utils.UserHolder;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.connection.BitFieldSubCommands;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+
+import javax.annotation.Resource;
+import javax.servlet.http.HttpSession;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import static com.hmdp.utils.RedisConstants.LOGIN_CODE_KEY;
+import static com.hmdp.utils.RedisConstants.LOGIN_CODE_TTL;
+import static com.hmdp.utils.SystemConstants.USER_NICK_NAME_PREFIX;
+
+/**
+ * <p>
+ * 服务实现类
+ * </p>
+ *
+ * @author 虎哥
+ * @since 2021-12-22
+ */
+@Service
+@Slf4j
+public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IUserService {
+
+    @Resource
+    private StringRedisTemplate stringRedisTemplate;
+
+    @Override
+    public Result sendCode(String phone, HttpSession session) {
+        //1.校验手机号
+        if(RegexUtils.isPhoneInvalid(phone)) {
+            //2.如果不符号，返回错误信息
+            return Result.fail("手机号格式错误");
+        }
+
+        //3.如果符号，生成验证码
+        String code = RandomUtil.randomNumbers(6);
+
+        //4.将验证码保存到redis
+        stringRedisTemplate.opsForValue().set(LOGIN_CODE_KEY + phone, code, LOGIN_CODE_TTL, TimeUnit.MINUTES);
+
+        //5.发送验证码
+        log.info("成功发送验证码：{}", code);
+
+        //返回ok
+        return Result.ok();
+    }
+
+    @Override
+    public Result login(LoginFormDTO loginForm, HttpSession session) {
+        //1.校验手机号
+        String phone = loginForm.getPhone();
+        if(RegexUtils.isPhoneInvalid(phone)) {
+            return Result.fail("手机号格式错误");
+        }
+
+        //2.校验验证码
+        String code = stringRedisTemplate.opsForValue().get(LOGIN_CODE_KEY + phone);
+        if(code == null) {
+            return Result.fail("验证码不存在");
+        } else if (!code.equals(loginForm.getCode())) {
+            //3.不一致，报错
+            return Result.fail("验证码错误");
+        }
+
+        //4.根据手机号查询用户 select * fron tb_user where phone = ?
+        User user = query().eq("phone", phone).one();
+
+        //5.判断用户是否存在
+        if (user == null) {
+            //6.不存在,则创建新用户并保存
+            user = createUserWithPhone(phone);
+        }
+
+        //7.保存用户信息到redis
+        //7.1随机生成token，作为登录令牌
+        String token = UUID.randomUUID().toString(true);
+
+        //7.2将User对象转为Hash存储
+        UserDTO userDTO = BeanUtil.copyProperties(user, UserDTO.class);
+        Map<String, Object> userMap = BeanUtil.beanToMap(userDTO, new HashMap<>(),
+                CopyOptions.create().setIgnoreNullValue(true).setFieldValueEditor((fieldName, fieldValue) -> fieldValue.toString()));
+
+        //存入UserHolder
+        UserHolder.saveUser(userDTO);
+
+        //7.3存储
+        stringRedisTemplate.opsForHash().putAll(RedisConstants.LOGIN_USER_KEY + token, userMap);
+        //7.4设置token有效期
+        stringRedisTemplate.expire(RedisConstants.LOGIN_USER_KEY + token, LOGIN_CODE_TTL, TimeUnit.MINUTES);
+
+        //8.返回token
+        return Result.ok(token);
+    }
+
+    private User createUserWithPhone(String phone) {
+        //创建新用户
+        User user = new User();
+        user.setPhone(phone);
+        user.setNickName(USER_NICK_NAME_PREFIX + RandomUtil.randomString(10));
+        //保存用户
+        save(user);
+        return user;
+    }
+
+    @Override
+    public Result logout() {
+        //1.删除用户
+        UserHolder.removeUser();
+        //2.返回结果
+        return Result.ok("退出成功");
+    }
+
+    @Override
+    public Result sign() {
+        //1.获取当前登录用户
+        UserDTO userDTO = UserHolder.getUser();
+        //2.获取日期
+        LocalDate now = LocalDate.now();
+        //3.拼接key
+        String keySuffix = now.format(DateTimeFormatter.ofPattern("yyyyMM"));
+        String key = RedisConstants.USER_SIGN_KEY + userDTO.getId() + keySuffix;
+        //4.获取今天是本月的第几天
+        Long dayOfMonth = (long) now.getDayOfMonth();
+        //5.写入redis SETBIT key offset 1
+        stringRedisTemplate.opsForValue().setBit(key, dayOfMonth - 1, true);
+        //6.返回
+        return Result.ok();
+    }
+
+    @Override
+    public Result signCount() {
+        //1.获取当前登录用户
+        UserDTO userDTO = UserHolder.getUser();
+        //2.获取日期
+        LocalDate now = LocalDate.now();
+        //3.拼接key
+        String keySuffix = now.format(DateTimeFormatter.ofPattern("yyyyMM"));
+        String key = RedisConstants.USER_SIGN_KEY + userDTO.getId() + keySuffix;
+        //4.获取今天是本月的第几天
+        int dayOfMonth = now.getDayOfMonth();
+        //5.获取本月截至今天为止的签到记录，返回一个十进制数字
+        List<Long> list = stringRedisTemplate.opsForValue().bitField(key, BitFieldSubCommands.create().get(BitFieldSubCommands.BitFieldType.unsigned(dayOfMonth)).valueAt(0));
+        if (list == null || list.isEmpty()) {
+            //没有任何签到结果
+            return Result.ok(0);
+        }
+        Long num = list.get(0);//num为签到记录的十进制数字
+        if (num == null) {
+            return Result.ok(0);
+        }
+        //6.循环遍历,让数字与1做与运算
+        int count = 0;
+        while (true) {
+            if (((num & 1)) == 0) {
+                break;
+            }
+            //让数字右移一位
+            num >>>= 1;
+            count++;
+        }
+        //返回
+        return Result.ok(count);
+    }
+}
